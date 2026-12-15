@@ -9,8 +9,11 @@ $DeployConfig = [ordered]@{
     OSLanguage             = 'en-us'
     OSEdition              = 'Enterprise'
     OSActivation           = 'Volume'
-    SyncLiveMicrosoftESD   = $true
-    StageM365Apps          = $true
+    SyncLiveMicrosoftESD     = $true
+    ValidateDriverPack       = $true
+    HPLiveDriverCatalogUrl   = 'https://hpia.hpcloud.hp.com/downloads/driverpackcatalog/HPClientDriverPackCatalog.cab'
+    DellLiveDriverCatalogUrl = 'https://downloads.dell.com/catalog/DriverPackCatalog.cab'
+    StageM365Apps            = $true
     ConfigXmlUrl           = 'https://raw.githubusercontent.com/rob-pnnl/OSDCloud/refs/heads/main/configuration.xml'
     OdtDownloadPageUrl     = 'https://www.microsoft.com/en-us/download/details.aspx?id=49117'
     OdtFallbackDirectUrl   = 'https://download.microsoft.com/download/6c1eeb25-cf8b-41d9-8d0d-cc1dbc032140/officedeploymenttool_20527-20150.exe'
@@ -504,6 +507,357 @@ exit /b 0
         }
     }
 }
+$EnsureValidDriverPack = {
+    <#
+    .SYNOPSIS
+        Pre-flight checks the OEM DriverPack URL resolved by OSDCloud before Start-OSDCloud.
+        If the baked catalog URL fails (404, DNS error, timeout) or no pack is matched,
+        queries HP's or Dell's live driver pack catalog to find a verified current URL and
+        injects it into OSD's in-memory catalog. If no reachable OEM driver pack is found,
+        silently falls back to Microsoft Update Catalog via $Global:MyOSDCloud.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$HPCatalogUrl,
+        [Parameter(Mandatory = $true)][string]$DellCatalogUrl,
+        [string]$TargetOSBuild = '26H2'
+    )
+
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+    $testDriverPackUrl = {
+        param(
+            [Parameter(Mandatory = $true)][string]$Url,
+            [int]$MaxAttempts = 3,
+            [int]$RetryDelaySeconds = 3
+        )
+        $lastErr = ''
+        $lastStatus = 0
+        for ($a = 1; $a -le $MaxAttempts; $a++) {
+            foreach ($method in @('HEAD', 'GET')) {
+                $resp = $null
+                try {
+                    $req = [System.Net.HttpWebRequest]::Create($Url)
+                    $req.Method = $method
+                    $req.Timeout = 15000
+                    $req.ReadWriteTimeout = 15000
+                    $req.AllowAutoRedirect = $true
+                    $req.UserAgent = 'OSDCloud-PreFlight/2.0'
+                    if ($method -eq 'GET') {
+                        $req.AddRange(0, 63)
+                    }
+                    $resp = $req.GetResponse()
+                    $code = [int]$resp.StatusCode
+                    $len = $resp.ContentLength
+                    $resp.Close()
+                    return [pscustomobject]@{
+                        Reachable     = $true
+                        StatusCode    = $code
+                        ContentLength = $len
+                        Error         = ''
+                    }
+                } catch [System.Net.WebException] {
+                    $lastErr = $_.Exception.Message
+                    if ($null -ne $_.Exception.Response) {
+                        $lastStatus = [int]$_.Exception.Response.StatusCode
+                        try { $_.Exception.Response.Close() } catch {}
+                        # Only fall back from HEAD to Range GET on 405 Method Not Allowed
+                        if ($method -eq 'HEAD' -and $lastStatus -eq 405) {
+                            continue
+                        }
+                        # Definitive HTTP 4xx (e.g., 404 Not Found) -- no need to retry
+                        if ($lastStatus -ge 400 -and $lastStatus -lt 500) {
+                            return [pscustomobject]@{
+                                Reachable     = $false
+                                StatusCode    = $lastStatus
+                                ContentLength = 0
+                                Error         = $lastErr
+                            }
+                        }
+                    }
+                    break
+                } catch {
+                    $lastErr = $_.Exception.Message
+                    break
+                } finally {
+                    if ($null -ne $resp) {
+                        try { $resp.Close() } catch {}
+                    }
+                }
+            }
+            if ($a -lt $MaxAttempts) {
+                Write-Host ("  [DriverPack Pre-Flight] Attempt {0}/{1} failed ({2}); retrying in {3}s..." -f $a, $MaxAttempts, $lastErr, $RetryDelaySeconds) -ForegroundColor DarkGray
+                Start-Sleep -Seconds $RetryDelaySeconds
+            }
+        }
+        return [pscustomobject]@{
+            Reachable     = $false
+            StatusCode    = $lastStatus
+            ContentLength = 0
+            Error         = $lastErr
+        }
+    }
+
+    $setMsCatalogFallback = {
+        param([string]$Reason)
+        Write-Warning (("DriverPack pre-flight fallback to Microsoft Update Catalog: {0}" -f $Reason))
+        if ($null -eq $Global:MyOSDCloud -or -not ($Global:MyOSDCloud -is [hashtable])) {
+            $Global:MyOSDCloud = @{}
+        }
+        $Global:MyOSDCloud.DriverPackName       = 'Microsoft Update Catalog'
+        $Global:MyOSDCloud.MSCatalogFirmware    = $true
+        $Global:MyOSDCloud.MSCatalogDiskDrivers = $true
+        $Global:MyOSDCloud.MSCatalogNetDrivers  = $true
+        $Global:MyOSDCloud.MSCatalogScsiDrivers = $true
+    }
+
+    $injectLiveDriverPack = {
+        param([pscustomobject]$LivePack)
+        $osdMod = Get-Module -Name OSD | Select-Object -First 1
+        if ($null -eq $osdMod) {
+            return $false
+        }
+        if (-not (Get-Command -Name 'Get-OSDCloudDriverPacks' -Module OSD -ErrorAction SilentlyContinue)) {
+            return $false
+        }
+        & $osdMod {
+            param($PackToInject)
+            if (Test-Path -Path 'function:Get-OSDCloudDriverPacks') {
+                $origSb = (Get-Item -Path 'function:Get-OSDCloudDriverPacks').ScriptBlock
+                Set-Item -Path 'function:script:Get-OSDCloudDriverPacks' -Value ({
+                    $orig = @(& $origSb)
+                    $filtered = @($orig | Where-Object {
+                        -not ($_.Product -contains $PackToInject.Product)
+                    })
+                    @($PackToInject) + $filtered
+                }.GetNewClosure())
+            }
+        } $LivePack
+        return $true
+    }
+
+    $manufacturer = ''
+    $product = ''
+    $model = ''
+    try {
+        if (Get-Command -Name 'Get-MyComputerManufacturer' -ErrorAction SilentlyContinue) {
+            $manufacturer = [string](Get-MyComputerManufacturer -Brief)
+        }
+        if (Get-Command -Name 'Get-MyComputerProduct' -ErrorAction SilentlyContinue) {
+            $product = [string](Get-MyComputerProduct)
+        }
+        if (Get-Command -Name 'Get-MyComputerModel' -ErrorAction SilentlyContinue) {
+            $model = [string](Get-MyComputerModel)
+        }
+    } catch {}
+    if ([string]::IsNullOrWhiteSpace($manufacturer)) {
+        try { $manufacturer = [string](Get-CimInstance -ClassName Win32_ComputerSystem).Manufacturer } catch {}
+    }
+    if ([string]::IsNullOrWhiteSpace($product)) {
+        try {
+            if ($manufacturer -match 'Dell') {
+                $product = [string](Get-CimInstance -ClassName Win32_ComputerSystem).SystemSKUNumber
+            } else {
+                $product = [string](Get-CimInstance -ClassName Win32_BaseBoard).Product
+            }
+        } catch {}
+    }
+    $product = $product.Trim()
+
+    Write-Host ""
+    Write-Host ("Checking OEM DriverPack availability ({0} | Product: {1} | Model: {2})..." -f $manufacturer, $product, $model) -ForegroundColor Cyan
+
+    # 1. Check what OSDCloud's current catalog resolves for this device
+    $currentPack = $null
+    try {
+        if (Get-Command -Name 'Get-OSDCloudDriverPack' -ErrorAction SilentlyContinue) {
+            $currentPack = Get-OSDCloudDriverPack | Select-Object -First 1
+        } elseif (Get-Command -Name 'Get-MyDriverPack' -ErrorAction SilentlyContinue) {
+            $currentPack = Get-MyDriverPack | Select-Object -First 1
+        }
+    } catch {
+        Write-Warning (("Could not query local OSD DriverPack catalog: {0}" -f $_.Exception.Message))
+    }
+
+    if ($null -ne $currentPack -and -not [string]::IsNullOrWhiteSpace($currentPack.Url)) {
+        Write-Host ("  Catalog DriverPack : {0}" -f $currentPack.Name) -ForegroundColor DarkGray
+        Write-Host ("  Catalog URL        : {0}" -f $currentPack.Url) -ForegroundColor DarkGray
+        $probe = & $testDriverPackUrl -Url $currentPack.Url
+        if ($probe.Reachable) {
+            $mbText = if ($probe.ContentLength -gt 0) { ("{0:N1} MB" -f ($probe.ContentLength / 1MB)) } else { 'size unknown' }
+            Write-Host ("  DriverPack Pre-Flight OK (HTTP {0}, {1})." -f $probe.StatusCode, $mbText) -ForegroundColor Green
+            return
+        }
+        Write-Warning (("  Catalog DriverPack URL failed pre-flight (HTTP {0}): {1}" -f $probe.StatusCode, $probe.Error))
+    } else {
+        Write-Host "  No DriverPack matched in static OSD catalog for this model." -ForegroundColor Yellow
+    }
+
+    # 2. Live OEM Catalog Lookup (HP or Dell)
+    $expandExe = Join-Path (Join-Path $env:SystemRoot 'System32') 'expand.exe'
+    $tempCatDir = Join-Path ([System.IO.Path]::GetTempPath()) ('osdcloud-drivercat-' + [guid]::NewGuid().ToString())
+    $livePack = $null
+
+    try {
+        if ($manufacturer -match 'HP|Hewlett' -and -not [string]::IsNullOrWhiteSpace($product)) {
+            Write-Host ("  Querying live HP Driver Pack catalog: {0}" -f $HPCatalogUrl) -ForegroundColor Cyan
+            [void][System.IO.Directory]::CreateDirectory($tempCatDir)
+            $cabFile = Join-Path $tempCatDir 'HPClientDriverPackCatalog.cab'
+            $xmlFile = Join-Path $tempCatDir 'HPClientDriverPackCatalog.xml'
+
+            $wc = New-Object System.Net.WebClient
+            $wc.Headers.Add('User-Agent', 'OSDCloud-PreFlight/2.0')
+            $wc.DownloadFile($HPCatalogUrl, $cabFile)
+            $wc.Dispose()
+
+            & $expandExe $cabFile $xmlFile | Out-Null
+            if (-not (Test-Path -LiteralPath $xmlFile -PathType Leaf)) {
+                throw "Failed to expand HPClientDriverPackCatalog.cab."
+            }
+
+            [xml]$hpXml = Get-Content -LiteralPath $xmlFile -Raw
+            $matches = @($hpXml.NewDataSet.HPClientDriverPackCatalog.ProductOSDriverPackList.ProductOSDriverPack | Where-Object {
+                $_.SystemId -ieq $product -and $_.OSName -match 'Windows 11'
+            })
+            if ($matches.Count -eq 0) {
+                $matches = @($hpXml.NewDataSet.HPClientDriverPackCatalog.ProductOSDriverPackList.ProductOSDriverPack | Where-Object {
+                    $_.SystemId -ieq $product
+                })
+            }
+
+            if ($matches.Count -gt 0) {
+                # Prefer newest Windows 11 release (26H2 -> 25H2 -> 24H2 -> 23H2 -> 22H2 -> 21H2 -> other)
+                $rankOrder = @($TargetOSBuild, '26H2', '25H2', '24H2', '23H2', '22H2', '21H2')
+                $best = $matches | Sort-Object {
+                    $osStr = [string]$_.OSName
+                    $r = 99
+                    for ($idx = 0; $idx -lt $rankOrder.Count; $idx++) {
+                        if ($osStr -match [regex]::Escape($rankOrder[$idx])) { $r = $idx; break }
+                    }
+                    $r
+                } | Select-Object -First 1
+
+                $sp = $hpXml.NewDataSet.HPClientDriverPackCatalog.SoftPaqList.SoftPaq | Where-Object { $_.Id -eq $best.SoftPaqId } | Select-Object -First 1
+                if ($null -ne $sp -and -not [string]::IsNullOrWhiteSpace($sp.Url)) {
+                    $hpUrl = ([string]$sp.Url).Trim()
+                    Write-Host ("  Live HP Catalog match: {0} ({1}) -> {2}" -f $best.SystemName, $best.OSName, $hpUrl) -ForegroundColor Cyan
+                    $hpProbe = & $testDriverPackUrl -Url $hpUrl
+                    if ($hpProbe.Reachable) {
+                        $fileName = $hpUrl.Split('/')[-1]
+                        $livePack = [pscustomobject]@{
+                            CatalogVersion = (Get-Date -Format 'yy.MM.dd')
+                            Status         = $null
+                            Component      = 'DriverPack'
+                            ReleaseDate    = [string]$sp.DateReleased
+                            Manufacturer   = 'HP'
+                            Model          = @([string]$best.SystemName)
+                            Product        = @($product)
+                            Name           = ("HP {0} {1} ({2})" -f $best.SystemName, $best.OSName, $sp.Id)
+                            PackageID      = [string]$sp.Id
+                            FileName       = $fileName
+                            Url            = $hpUrl
+                            OS             = 'Windows 11 x64'
+                            OSVersion      = 'Windows 11'
+                            OSReleaseId    = $TargetOSBuild
+                            OSArchitecture = 'x64'
+                            HashMD5        = [string]$sp.MD5
+                            Guid           = '00000000-0000-0000-0000-111111111111'
+                        }
+                    } else {
+                        Write-Warning (("  Live HP URL also failed pre-flight (HTTP {0}): {1}" -f $hpProbe.StatusCode, $hpProbe.Error))
+                    }
+                }
+            } else {
+                Write-Warning (("  No HP live catalog entry found for SystemId '{0}'." -f $product))
+            }
+        }
+        elseif ($manufacturer -match 'Dell' -and -not [string]::IsNullOrWhiteSpace($product)) {
+            Write-Host ("  Querying live Dell Driver Pack catalog: {0}" -f $DellCatalogUrl) -ForegroundColor Cyan
+            [void][System.IO.Directory]::CreateDirectory($tempCatDir)
+            $cabFile = Join-Path $tempCatDir 'DriverPackCatalog.cab'
+            $xmlFile = Join-Path $tempCatDir 'DriverPackCatalog.xml'
+
+            $wc = New-Object System.Net.WebClient
+            $wc.Headers.Add('User-Agent', 'OSDCloud-PreFlight/2.0')
+            $wc.DownloadFile($DellCatalogUrl, $cabFile)
+            $wc.Dispose()
+
+            & $expandExe $cabFile $xmlFile | Out-Null
+            if (-not (Test-Path -LiteralPath $xmlFile -PathType Leaf)) {
+                throw "Failed to expand Dell DriverPackCatalog.cab."
+            }
+
+            [xml]$dellXml = Get-Content -LiteralPath $xmlFile -Raw
+            $baseLoc = ([string]$dellXml.DriverPackManifest.baseLocation).TrimEnd('/')
+            if ([string]::IsNullOrWhiteSpace($baseLoc)) { $baseLoc = 'downloads.dell.com' }
+            $normSku = $product.PadLeft(4, '0').ToUpperInvariant()
+
+            $dellMatches = @($dellXml.DriverPackManifest.DriverPackage | Where-Object {
+                $_.type -eq 'Win' -and
+                ($_.SupportedSystems.Brand.Model | Where-Object {
+                    ([string]$_.systemID).PadLeft(4, '0').ToUpperInvariant() -eq $normSku
+                })
+            })
+
+            $win11Matches = @($dellMatches | Where-Object {
+                $_.SupportedOperatingSystems.OperatingSystem | Where-Object {
+                    $_.osCode -match 'Windows11|Win11' -and $_.osArch -match 'x64'
+                }
+            })
+            if ($win11Matches.Count -gt 0) { $dellMatches = $win11Matches }
+
+            if ($dellMatches.Count -gt 0) {
+                $best = $dellMatches | Sort-Object -Property dateTime -Descending | Select-Object -First 1
+                $relPath = ([string]$best.path).TrimStart('/')
+                $dellUrl = ("https://{0}/{1}" -f $baseLoc, $relPath)
+                Write-Host ("  Live Dell Catalog match: {0} -> {1}" -f $best.releaseID, $dellUrl) -ForegroundColor Cyan
+                $dellProbe = & $testDriverPackUrl -Url $dellUrl
+                if ($dellProbe.Reachable) {
+                    $fileName = $dellUrl.Split('/')[-1]
+                    $livePack = [pscustomobject]@{
+                        CatalogVersion = (Get-Date -Format 'yy.MM.dd')
+                        Status         = $null
+                        Component      = 'DriverPack'
+                        ReleaseDate    = [string]$best.dateTime
+                        Manufacturer   = 'Dell'
+                        Model          = @($model)
+                        Product        = @($product)
+                        Name           = ("Dell {0} Win11 ({1})" -f $model, $best.releaseID)
+                        PackageID      = [string]$best.releaseID
+                        FileName       = $fileName
+                        Url            = $dellUrl
+                        OS             = 'Windows 11 x64'
+                        OSVersion      = 'Windows 11'
+                        OSReleaseId    = $TargetOSBuild
+                        OSArchitecture = 'x64'
+                        HashMD5        = [string]$best.hashMD5
+                        Guid           = '00000000-0000-0000-0000-222222222222'
+                    }
+                } else {
+                    Write-Warning (("  Live Dell URL also failed pre-flight (HTTP {0}): {1}" -f $dellProbe.StatusCode, $dellProbe.Error))
+                }
+            } else {
+                Write-Warning (("  No Dell live catalog entry found for SystemID '{0}'." -f $normSku))
+            }
+        }
+    } catch {
+        Write-Warning (("  Live OEM driver catalog check failed: {0}" -f $_.Exception.Message))
+    } finally {
+        if (Test-Path -LiteralPath $tempCatDir) {
+            Remove-Item -LiteralPath $tempCatDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($null -ne $livePack) {
+        if (& $injectLiveDriverPack -LivePack $livePack) {
+            Write-Host ("  Injected verified live DriverPack into OSDCloud: {0}" -f $livePack.Name) -ForegroundColor Green
+            return
+        }
+    }
+
+    # 3. Silent fallback to Microsoft Update Catalog so Start-OSDCloud never fails on a dead OEM URL
+    & $setMsCatalogFallback -Reason 'OEM DriverPack URL was unreachable and no verified live OEM pack could be resolved.'
+}
 #endregion HELPER FUNCTIONS
 
 #region TECHNICIAN CONFIRMATION
@@ -643,6 +997,9 @@ try {
     }
 } catch {
     Write-Warning (("Could not preview Get-FeatureUpdate: {0}" -f $_.Exception.Message))
+}
+if ($DeployConfig.ValidateDriverPack) {
+    & $EnsureValidDriverPack -HPCatalogUrl $DeployConfig.HPLiveDriverCatalogUrl -DellCatalogUrl $DeployConfig.DellLiveDriverCatalogUrl -TargetOSBuild $DeployConfig.OSBuild
 }
 #endregion OSD MODULE VERIFICATION & LIVE CATALOG SYNC
 
